@@ -19,7 +19,7 @@
  */
 import type { FlowEngine } from './flow-engine.ts'
 import type { TransportSender } from '../types.ts'
-import type { SuppressionStore } from '../suppression/suppression-store.ts'
+import type { CapaSupresion } from '../crmport/tipos.ts'
 import { runDueFlowWaits, type FlowWaitRunSummary } from './flow-wait-runner.ts'
 import { runDueSequenceSteps, type SequenceRunSummary } from './sequence-runner.ts'
 
@@ -44,7 +44,7 @@ export interface SchedulerHandle {
 export interface StartSchedulerOptions {
   engine: FlowEngine
   transport: TransportSender
-  suppression?: SuppressionStore
+  suppression?: CapaSupresion
   /** Cada cuánto mira (por defecto SCHEDULER_INTERVAL_MS o 30 000 ms; mínimo 1000). */
   intervalMs?: number
   /** Tope de elementos por pasada y por cola (1..500, por defecto 50). */

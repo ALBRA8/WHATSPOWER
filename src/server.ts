@@ -6,6 +6,8 @@ import { startScheduler } from './engine/scheduler.ts'
 import { MockTransportSender, HttpAlbraTransportSender } from './adapters/transport.ts'
 import { MetaCloudOrgTransport } from './adapters/meta-cloud-org-transport.ts'
 import { MockCrmClient, HttpCrmClient } from './adapters/crm-client.ts'
+import { modoCrmPortDeEntorno, puertoCrmWhatsPowerDeEntorno } from './crmport/fabrica.ts'
+import { SupresionNoDisponible } from './crmport/tipos.ts'
 import { renderStudioHtml } from './studio/studio-html.ts'
 import { renderDashboardHtml, dashboardAsset } from './dashboard/dashboard-html.ts'
 import { handleDashboardApi } from './dashboard/dashboard-api.ts'
@@ -128,7 +130,14 @@ export function createAgenticServer(options?: {
     || process.env.AGENTIC_2A_WEBHOOK_SECRET
     || process.env.WEBHOOK_SECRET
 
-  const router = new ConversationRouter(db, transport, crm)
+  // B2 (D-041, Parte C): el CrmPort al dueño único del consentimiento/bajas.
+  // `CRM_PORT_MODE=whatspower-crm` activa el camino HTTP (exige
+  // WHATSPOWER_CRM_URL; sin ella, error de ARRANQUE — jamás un modo silencioso).
+  // El default `albra` no construye puerto: byte a byte el comportamiento histórico.
+  const crmPort = modoCrmPortDeEntorno() === 'whatspower-crm' ? puertoCrmWhatsPowerDeEntorno() : undefined
+  if (crmPort) console.log('[CrmPort] modo whatspower-crm: consentimiento y bajas viven en el CRM-WHATSPOWER (caché fail-closed ≤ 60 s)')
+
+  const router = new ConversationRouter(db, transport, crm, crmPort)
   // B3: provisión de credenciales de servicio por organización (env ORG_SERVICE_CREDENTIALS
   // formato "orgId:credencial,orgId2:credencial2"). Solo se persisten hashes; nunca se loguean.
   const provisionedCreds = provisionOrgServiceCredentialsFromEnv(db)
@@ -727,7 +736,19 @@ export function createAgenticServer(options?: {
       const orgAuthSupp = requireOrgServiceAuth(req, res)
       if (!orgAuthSupp) return
       const orgId = orgAuthSupp.orgId
-      const suppressed = router.getSuppressionStore().isSuppressed(orgId, phone)
+      // B2 (D-041): con el CrmPort la lectura es del dueño único; si no
+      // responde, fail-closed 503 — el consultante NO puede asumir «libre».
+      let suppressed: boolean
+      try {
+        suppressed = await router.getSuppressionStore().isSuppressed(orgId, phone)
+      } catch (err) {
+        if (err instanceof SupresionNoDisponible) {
+          res.writeHead(503, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'SUPPRESSION_CHECK_UNAVAILABLE', organizationId: orgId, detail: err.message }))
+          return
+        }
+        throw err
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' })
       // (contrato v2) Eco de organización para verificación del cliente (5.A)
       res.end(JSON.stringify({ phone, suppressed, organizationId: orgId }))
@@ -765,7 +786,7 @@ export function createAgenticServer(options?: {
       } catch {}
 
       const orgId = orgAuthPost.orgId
-      router.getSuppressionStore().addSuppression(orgId, phone, reason)
+      await router.getSuppressionStore().addSuppression(orgId, phone, reason)
       console.log(`[Seguridad 2A AUDIT] Registro de supresión para: ${phone.slice(0, 4)}***${phone.slice(-2)} (org: ${orgId}, Motivo: "${reason}", IP: ${req.socket.remoteAddress}, Time: ${new Date().toISOString()})`)
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ phone, suppressed: true, reason, organizationId: orgId }))
@@ -788,8 +809,18 @@ export function createAgenticServer(options?: {
       }
 
       const orgId = orgAuthDel.orgId
-      const wasSuppressed = router.getSuppressionStore().isSuppressed(orgId, phone)
-      router.getSuppressionStore().removeSuppression(orgId, phone)
+      let wasSuppressed: boolean
+      try {
+        wasSuppressed = await router.getSuppressionStore().isSuppressed(orgId, phone)
+      } catch (err) {
+        if (err instanceof SupresionNoDisponible) {
+          res.writeHead(503, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'SUPPRESSION_CHECK_UNAVAILABLE', organizationId: orgId, detail: err.message }))
+          return
+        }
+        throw err
+      }
+      await router.getSuppressionStore().removeSuppression(orgId, phone)
       console.log(`[Seguridad 2A AUDIT] Eliminación autorizada de supresión para: ${phone.slice(0, 4)}***${phone.slice(-2)} (org: ${orgId}, Estaba suprimido: ${wasSuppressed}, IP: ${req.socket.remoteAddress}, Time: ${new Date().toISOString()})`)
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ phone, suppressed: false, removed: true, wasSuppressed, organizationId: orgId }))
@@ -848,6 +879,25 @@ export function createAgenticServer(options?: {
       try {
         const body = JSON.parse(rb.body)
         const orgId = identity?.orgId ?? body.organizationId ?? 'default'
+        // B2 (D-041): con el CrmPort la decisión de consentimiento se escribe
+        // PRIMERO en el dueño único (CRM-WHATSPOWER) y el espejo local queda
+        // best-effort para el historial de compliance de 2A. En modo albra,
+        // exactamente el comportamiento de siempre.
+        const puerto = router.getCrmPort()
+        let sincronizado: boolean | undefined
+        if (puerto) {
+          const r = await puerto.fijarConsentimiento(orgId, body.contactPhone, body.consentido !== false, {
+            fuente: '2a/compliance',
+            nota: body.textShown || undefined,
+          })
+          if (!r.ok) {
+            // Fail-closed: sin el dueño no se registra un «sí» que luego no se vería.
+            res.writeHead(503, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ error: 'CRM_UNAVAILABLE', detail: r.error }))
+            return
+          }
+          sincronizado = true
+        }
         const rec = router.getConsentStore().recordConsent({
           organizationId: orgId,
           contactPhone: body.contactPhone,
@@ -858,7 +908,7 @@ export function createAgenticServer(options?: {
           authorizedAt: body.authorizedAt,
         })
         res.writeHead(201, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, consent: rec }))
+        res.end(JSON.stringify({ ok: true, consent: rec, ...(sincronizado ? { crmSincronizado: true } : {}) }))
       } catch (err: any) {
         res.writeHead(400, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: err.message }))
@@ -876,7 +926,7 @@ export function createAgenticServer(options?: {
       try {
         const body = JSON.parse(rb.body)
         const orgId = identity?.orgId ?? body.organizationId ?? 'default'
-        router.getSuppressionStore().addSuppression(orgId, body.contactPhone, body.reason || 'opt_out')
+        await router.getSuppressionStore().addSuppression(orgId, body.contactPhone, body.reason || 'opt_out')
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: true, suppressed: true, consentRevoked: true }))
       } catch (err: any) {

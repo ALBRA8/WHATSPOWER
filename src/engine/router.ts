@@ -4,6 +4,9 @@ import type { InboundEvent, InboundContact, ExecutionResult, TransportSender, Cr
 import { LockManager } from '../state/lock-manager.ts'
 import { SuppressionStore } from '../suppression/suppression-store.ts'
 import { ConsentStore } from '../safety/consent-store.ts'
+import { SupresionPorCrmPort } from '../crmport/capa-supresion.ts'
+import type { CapaSupresion, CrmPort } from '../crmport/tipos.ts'
+import { SupresionNoDisponible } from '../crmport/tipos.ts'
 import { evaluateDeterministicRules } from './rules.ts'
 import { FlowEngine } from './flow-engine.ts'
 
@@ -114,29 +117,48 @@ export class ConversationRouter {
   transport: TransportSender
   crm: CrmClientInterface
   private lockManager: LockManager
-  private suppressionStore: SuppressionStore
+  /** Tienda local de supresión (espejo en modo whatspower-crm; fuente en modo albra). */
+  private suppressionLocal: SuppressionStore
+  /** La capa que consumen las compuertas de envío (local tal cual, o el shim del CrmPort). */
+  private suppressionStore: CapaSupresion
   private consentStore: ConsentStore
   private flowEngine: FlowEngine
+  /** B2 (D-041): el puerto al dueño único; `undefined` = modo albra puro. */
+  private crmPort?: CrmPort
 
   constructor(
     db: DatabaseSync,
     transport: TransportSender,
-    crm: CrmClientInterface
+    crm: CrmClientInterface,
+    crmPort?: CrmPort
   ) {
     this.db = db
     this.transport = transport
     this.crm = crm
     this.lockManager = new LockManager(db)
     this.consentStore = new ConsentStore(db)
-    this.suppressionStore = new SuppressionStore(db, this.consentStore)
+    this.suppressionLocal = new SuppressionStore(db, this.consentStore)
+    // B2 (D-041): SOLO el modo whatspower-crm envuelve la capa — el dueño
+    // único del consentimiento/bajas responde y el espejo local solo acota.
+    // Un puerto albra NO envuelve (el camino local es byte a byte el de hoy).
+    this.suppressionStore =
+      crmPort && crmPort.modo === 'whatspower-crm'
+        ? new SupresionPorCrmPort(crmPort, this.suppressionLocal)
+        : this.suppressionLocal
+    this.crmPort = crmPort && crmPort.modo === 'whatspower-crm' ? crmPort : undefined
     this.flowEngine = new FlowEngine(db)
+  }
+
+  /** El puerto activo (`undefined` en modo albra — nada consulta al CRM). */
+  getCrmPort(): CrmPort | undefined {
+    return this.crmPort
   }
 
   getLockManager(): LockManager {
     return this.lockManager
   }
 
-  getSuppressionStore(): SuppressionStore {
+  getSuppressionStore(): CapaSupresion {
     return this.suppressionStore
   }
 
@@ -547,7 +569,7 @@ export class ConversationRouter {
 
     // 2. VERIFICACIÓN DE BAJA / SUPRESIÓN
     if (this.suppressionStore.isOptOutKeyword(message.text)) {
-      this.suppressionStore.addSuppression(orgId, phone, 'Solicitud voluntaria de baja')
+      await this.suppressionStore.addSuppression(orgId, phone, 'Solicitud voluntaria de baja')
       this.lockManager.releaseLock(phone, orgId)
 
       const farewell = '🚫 Has sido dado de baja correctamente. No volverás a recibir mensajes automáticos de nuestra parte.'
@@ -568,14 +590,29 @@ export class ConversationRouter {
       })
     }
 
-    // Si ya estaba en la lista de supresión, se descarta en silencio
-    if (this.suppressionStore.isSuppressed(orgId, phone)) {
-      return complete({
-        handled: false,
-        actionTaken: 'ignored',
-        error: 'Contacto suprimido por política de baja',
-        correlationId,
-      })
+    // Si ya estaba en la lista de supresión, se descarta en silencio.
+    // B2 (D-041, fail-closed): si el dueño único (CRM) no responde, el estado
+    // del contacto es DESCONOCIDO — no se procesa el envío (acción explícita
+    // `suppression_unavailable`, análoga a `SKIPPED_SUPPRESSION_UNAVAILABLE` de 2B).
+    try {
+      if (await this.suppressionStore.isSuppressed(orgId, phone)) {
+        return complete({
+          handled: false,
+          actionTaken: 'ignored',
+          error: 'Contacto suprimido por política de baja',
+          correlationId,
+        })
+      }
+    } catch (err) {
+      if (err instanceof SupresionNoDisponible) {
+        return complete({
+          handled: false,
+          actionTaken: 'suppression_unavailable',
+          error: `Dueño único del consentimiento no disponible (fail-closed): ${err.message}`,
+          correlationId,
+        })
+      }
+      throw err
     }
 
     // 3. ADQUISICIÓN ATÓMICA DE LOCK

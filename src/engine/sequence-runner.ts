@@ -33,9 +33,10 @@
 import { canonicalPhone } from './flow-engine.ts'
 import type { FlowEngine, DueSequenceWork } from './flow-engine.ts'
 import type { TransportSender } from '../types.ts'
-import type { SuppressionStore } from '../suppression/suppression-store.ts'
+import type { CapaSupresion } from '../crmport/tipos.ts'
+import { SupresionNoDisponible } from '../crmport/tipos.ts'
 
-export type SequenceStepState = 'sent' | 'completed' | 'failed' | 'uncertain' | 'skipped_suppressed'
+export type SequenceStepState = 'sent' | 'completed' | 'failed' | 'uncertain' | 'skipped_suppressed' | 'skipped_suppression_unavailable'
 
 export interface SequenceStepResult {
   enrollmentId: string
@@ -69,7 +70,7 @@ export interface RunDueSequenceStepsOptions {
   engine: FlowEngine
   transport: TransportSender
   /** Si se pasa, se respeta la lista de bajas por organización. */
-  suppression?: SuppressionStore
+  suppression?: CapaSupresion
   /** Momento de la pasada (por defecto, ahora). Se inyecta en las pruebas. */
   now?: number
   /** Tope de inscripciones por pasada (1-500, defecto 50). */
@@ -113,12 +114,23 @@ export async function runDueSequenceSteps(opts: RunDueSequenceStepsOptions): Pro
     }
 
     // (3) Baja formal: ni un mensaje más, y fuera de la secuencia.
-    if (suppression && suppression.isSuppressed(item.organizationId, phone)) {
-      engine.closeSequenceEnrollment(item.organizationId, item.enrollmentId, 'CANCELLED')
-      summary.skippedSuppressed++
-      summary.results.push({ ...base, state: 'skipped_suppressed', nextRunAt: null })
-      log(`[secuencias] ${phone}: está en la lista de bajas; no se envía el paso ${item.stepOrder}`)
-      continue
+    // B2 (D-041): si el dueño único no responde, el estado es DESCONOCIDO →
+    // skip fail-closed (jamás se envía «porque sí»).
+    try {
+      if (suppression && (await suppression.isSuppressed(item.organizationId, phone))) {
+        engine.closeSequenceEnrollment(item.organizationId, item.enrollmentId, 'CANCELLED')
+        summary.skippedSuppressed++
+        summary.results.push({ ...base, state: 'skipped_suppressed', nextRunAt: null })
+        log(`[secuencias] ${phone}: está en la lista de bajas; no se envía el paso ${item.stepOrder}`)
+        continue
+      }
+    } catch (err) {
+      if (err instanceof SupresionNoDisponible) {
+        summary.results.push({ ...base, state: 'skipped_suppression_unavailable', nextRunAt: null })
+        log(`[secuencias] ${phone}: dueño de bajas no disponible (fail-closed); paso ${item.stepOrder} no se envía`)
+        continue
+      }
+      throw err
     }
 
     // La misma clave para la correlación y para la idempotencia: si esta pasada

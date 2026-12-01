@@ -25,13 +25,15 @@
 import { canonicalPhone } from './flow-engine.ts'
 import type { DueFlowWait, FlowEngine } from './flow-engine.ts'
 import type { TransportSender } from '../types.ts'
-import type { SuppressionStore } from '../suppression/suppression-store.ts'
+import type { CapaSupresion } from '../crmport/tipos.ts'
+import { SupresionNoDisponible } from '../crmport/tipos.ts'
 
 export type FlowWaitState =
   | 'sent'
   | 'failed'
   | 'uncertain'
   | 'skipped_suppressed'
+  | 'skipped_suppression_unavailable'
   | 'cancelled_busy'
   | 'abandoned'
 
@@ -63,7 +65,7 @@ export interface FlowWaitRunSummary {
 export interface RunDueFlowWaitsOptions {
   engine: FlowEngine
   transport: TransportSender
-  suppression?: SuppressionStore
+  suppression?: CapaSupresion
   /** Hora de la pasada (epoch ms). Por defecto, ahora. Sirve para las pruebas. */
   now?: number
   /** Tope de esperas por pasada (1..500, por defecto 50). */
@@ -102,12 +104,22 @@ export async function runDueFlowWaits(opts: RunDueFlowWaitsOptions): Promise<Flo
     }
 
     // (1) Baja formal: a quien pidió no recibir nada no se le despierta un flujo.
-    if (suppression && suppression.isSuppressed(espera.organizationId, phone)) {
-      engine.settleFlowWait(espera.id, 'CANCELLED', now)
-      resumen.skippedSuppressed++
-      resumen.results.push({ ...base, state: 'skipped_suppressed', sent: 0 })
-      log(`[esperas] ${phone}: está en la lista de bajas; no se despierta el flujo ${espera.flowId}`)
-      continue
+    // B2 (D-041): dueño único no disponible → skip fail-closed.
+    try {
+      if (suppression && (await suppression.isSuppressed(espera.organizationId, phone))) {
+        engine.settleFlowWait(espera.id, 'CANCELLED', now)
+        resumen.skippedSuppressed++
+        resumen.results.push({ ...base, state: 'skipped_suppressed', sent: 0 })
+        log(`[esperas] ${phone}: está en la lista de bajas; no se despierta el flujo ${espera.flowId}`)
+        continue
+      }
+    } catch (err) {
+      if (err instanceof SupresionNoDisponible) {
+        resumen.results.push({ ...base, state: 'skipped_suppression_unavailable', sent: 0 })
+        log(`[esperas] ${phone}: dueño de bajas no disponible (fail-closed); flujo ${espera.flowId} no se despierta`)
+        continue
+      }
+      throw err
     }
 
     // (2) Sólo la pasada que la toma puede reanudarla.

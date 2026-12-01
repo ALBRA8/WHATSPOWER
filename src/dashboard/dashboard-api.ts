@@ -26,7 +26,8 @@ import type { LockManager } from '../state/lock-manager.ts'
 import type { TeamManager } from '../state/team-manager.ts'
 import type { CannedResponseManager } from '../engine/canned-responses.ts'
 import type { GrowthToolsManager } from '../engine/growth-tools.ts'
-import type { SuppressionStore } from '../suppression/suppression-store.ts'
+import type { CapaSupresion } from '../crmport/tipos.ts'
+import { SupresionNoDisponible } from '../crmport/tipos.ts'
 import type { TransportSender } from '../types.ts'
 import type { FlowDefinition, SequenceDefinition } from '../engine/flow-types.ts'
 import {
@@ -50,7 +51,7 @@ export interface DashboardContext {
   team: TeamManager
   canned: CannedResponseManager
   growth: GrowthToolsManager
-  suppression: SuppressionStore
+  suppression: CapaSupresion
   transport: TransportSender
 }
 
@@ -455,15 +456,21 @@ export async function handleDashboardApi(ctx: DashboardContext): Promise<boolean
       if (!isAdmin) return denied('cambiar la lista de bajas')
       const parsed = await readJson(ctx)
       if (!parsed.ok) return true
-      if (parsed.data.suppressed === false) {
-        ctx.suppression.removeSuppression(orgId, phone)
-        audit(ctx, { action: 'suppression.remove', subject: phone, detail: { reason: parsed.data.reason || null } })
-        json(res, 200, { ok: true, suppressed: false })
-      } else {
-        const reason = String(parsed.data.reason || 'Baja manual desde el panel').slice(0, 200)
-        ctx.suppression.addSuppression(orgId, phone, reason)
-        audit(ctx, { action: 'suppression.add', subject: phone, detail: { reason } })
-        json(res, 200, { ok: true, suppressed: true })
+      try {
+        if (parsed.data.suppressed === false) {
+          await ctx.suppression.removeSuppression(orgId, phone)
+          audit(ctx, { action: 'suppression.remove', subject: phone, detail: { reason: parsed.data.reason || null } })
+          json(res, 200, { ok: true, suppressed: false })
+        } else {
+          const reason = String(parsed.data.reason || 'Baja manual desde el panel').slice(0, 200)
+          await ctx.suppression.addSuppression(orgId, phone, reason)
+          audit(ctx, { action: 'suppression.add', subject: phone, detail: { reason } })
+          json(res, 200, { ok: true, suppressed: true })
+        }
+      } catch (err) {
+        // B2 (D-041): el shim de escritura jamás lanza (el espejo local ya
+        // quedó escrito); nada que fallar aquí — el try es documental.
+        void err
       }
       return true
     }
@@ -481,10 +488,20 @@ export async function handleDashboardApi(ctx: DashboardContext): Promise<boolean
         audit(ctx, { action: 'sequence.cancel', subject: phone, detail: { sequenceId } })
         json(res, 200, { ok: true, status: 'CANCELLED' })
       } else {
-        if (ctx.suppression.isSuppressed(orgId, phone)) {
-          audit(ctx, { action: 'sequence.enroll', subject: phone, outcome: 'rejected', detail: { sequenceId, reason: 'suppressed' } })
-          json(res, 409, { error: 'El contacto está dado de baja: no se inscribe en secuencias.' })
-          return true
+        try {
+          if (await ctx.suppression.isSuppressed(orgId, phone)) {
+            audit(ctx, { action: 'sequence.enroll', subject: phone, outcome: 'rejected', detail: { sequenceId, reason: 'suppressed' } })
+            json(res, 409, { error: 'El contacto está dado de baja: no se inscribe en secuencias.' })
+            return true
+          }
+        } catch (err) {
+          if (err instanceof SupresionNoDisponible) {
+            // B2 (D-041): el dueño único no respondió → fail-closed, no se inscribe.
+            audit(ctx, { action: 'sequence.enroll', subject: phone, outcome: 'rejected', detail: { sequenceId, reason: 'suppression_unavailable' } })
+            json(res, 503, { error: 'Dueño único de bajas no disponible (fail-closed): no se inscribe.' })
+            return true
+          }
+          throw err
         }
         ctx.engine.enrollContactInSequence(orgId, phone, sequenceId)
         audit(ctx, { action: 'sequence.enroll', subject: phone, detail: { sequenceId } })
@@ -569,10 +586,20 @@ export async function handleDashboardApi(ctx: DashboardContext): Promise<boolean
         json(res, 400, { error: 'Mensaje demasiado largo (máx. 4096)' })
         return true
       }
-      if (ctx.suppression.isSuppressed(orgId, phone)) {
-        audit(ctx, { action: 'inbox.reply', subject: phone, outcome: 'rejected', detail: { reason: 'suppressed', length: text.length } })
-        json(res, 409, { error: 'El contacto está dado de baja (supresión): no se puede enviar.' })
-        return true
+      try {
+        if (await ctx.suppression.isSuppressed(orgId, phone)) {
+          audit(ctx, { action: 'inbox.reply', subject: phone, outcome: 'rejected', detail: { reason: 'suppressed', length: text.length } })
+          json(res, 409, { error: 'El contacto está dado de baja (supresión): no se puede enviar.' })
+          return true
+        }
+      } catch (err) {
+        if (err instanceof SupresionNoDisponible) {
+          // B2 (D-041): el dueño único no respondió → fail-closed, no se envía.
+          audit(ctx, { action: 'inbox.reply', subject: phone, outcome: 'rejected', detail: { reason: 'suppression_unavailable' } })
+          json(res, 503, { error: 'Dueño único de bajas no disponible (fail-closed): no se puede enviar.' })
+          return true
+        }
+        throw err
       }
       // Freno por organización: un bucle en la interfaz no puede inundar el canal.
       const gate = replyLimiter.check(`reply:${orgId}`, DASHBOARD_LIMITS.repliesPerMinute)
@@ -730,10 +757,20 @@ export async function handleDashboardApi(ctx: DashboardContext): Promise<boolean
       audit(ctx, { action: 'sequence.cancel', subject: phone, detail: { sequenceId } })
       json(res, 200, { ok: true, status: 'CANCELLED' })
     } else {
-      if (ctx.suppression.isSuppressed(orgId, phone)) {
-        audit(ctx, { action: 'sequence.enroll', subject: phone, outcome: 'rejected', detail: { sequenceId, reason: 'suppressed' } })
-        json(res, 409, { error: 'El contacto está dado de baja: no se inscribe en secuencias.' })
-        return true
+      try {
+        if (await ctx.suppression.isSuppressed(orgId, phone)) {
+          audit(ctx, { action: 'sequence.enroll', subject: phone, outcome: 'rejected', detail: { sequenceId, reason: 'suppressed' } })
+          json(res, 409, { error: 'El contacto está dado de baja: no se inscribe en secuencias.' })
+          return true
+        }
+      } catch (err) {
+        if (err instanceof SupresionNoDisponible) {
+          // B2 (D-041): el dueño único no respondió → fail-closed, no se inscribe.
+          audit(ctx, { action: 'sequence.enroll', subject: phone, outcome: 'rejected', detail: { sequenceId, reason: 'suppression_unavailable' } })
+          json(res, 503, { error: 'Dueño único de bajas no disponible (fail-closed): no se inscribe.' })
+          return true
+        }
+        throw err
       }
       ctx.engine.enrollContactInSequence(orgId, phone, sequenceId)
       audit(ctx, { action: 'sequence.enroll', subject: phone, detail: { sequenceId } })
