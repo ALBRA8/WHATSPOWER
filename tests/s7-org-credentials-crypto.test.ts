@@ -25,6 +25,7 @@ describe('kit S7 — org-credentials-crypto', () => {
   it('roundtrip: cifra y descifra el token Meta de la org', () => {
     process.env.CRM_ENCRYPTION_KEY = KEY
     const enc = encryptOrgSecret('EAAG-meta-token-secreto')
+    assert.ok(enc)
     assert.match(enc, /^v1:/)
     assert.equal(decryptOrgSecret(enc), 'EAAG-meta-token-secreto')
   })

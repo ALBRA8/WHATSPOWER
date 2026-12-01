@@ -43,7 +43,6 @@ describe('kit F6 — payment-adapter', () => {
     await assert.rejects(async () => adapter.createCharge({ orgId: 'org-a', amount: -5 }), /número positivo/)
     await assert.rejects(async () => adapter.createCharge({ orgId: 'org-a', amount: 0 }), /número positivo/)
     await assert.rejects(async () => adapter.createCharge({ orgId: 'org-a', amount: 100, currency: 'BTC' }), /moneda no soportada/)
-    // @ts-expect-error — guarda deliberadamente violada (orgId ausente)
     await assert.rejects(async () => adapter.createCharge({ amount: 100 } as any), /orgId requerido/)
     const ok = await adapter.createCharge({ orgId: 'org-a', amount: 100, currency: 'COP' })
     assert.ok(ok)
