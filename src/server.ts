@@ -9,6 +9,7 @@ import { MockCrmClient, HttpCrmClient } from './adapters/crm-client.ts'
 import { modoCrmPortDeEntorno, puertoCrmWhatsPowerDeEntorno } from './crmport/fabrica.ts'
 import { SupresionNoDisponible } from './crmport/tipos.ts'
 import { renderStudioHtml } from './studio/studio-html.ts'
+import { renderEcosystemErrorHtml, ecosystemErrorCopy } from './studio/ecosystem-error-html.ts'
 import { renderDashboardHtml, dashboardAsset } from './dashboard/dashboard-html.ts'
 import { handleDashboardApi } from './dashboard/dashboard-api.ts'
 import { TeamManager } from './state/team-manager.ts'
@@ -37,6 +38,7 @@ import {
   productionConfigProblems,
   type InternalIdentity,
 } from './security.ts'
+import { verifyEcosystemToken, SingleUseJti } from './ecosystem-sso.ts'
 import {
   verifyOrgServiceCredential,
   extractOrgServiceAuth,
@@ -239,6 +241,8 @@ export function createAgenticServer(options?: {
   // limiter en memoria equivalentes eran código muerto con límites duplicados.
   const refRate = new RateLimiter(300, 60_000)
   const studioLoginRate = new RateLimiter(10, 60_000)
+  // (ecosistema 2026-11-17) jti de enlaces SSO del CRM: un solo canje por enlace
+  const ecosystemJti = new SingleUseJti()
   const qrRate = new RateLimiter(30, 60_000) // (integral §7): /qr/data 30/min por IP
   // (integral) Rate limiting deslizante para la puerta /api/* + purga periódica
   const rateLimiter = new SlidingRateLimiter()
@@ -295,6 +299,110 @@ export function createAgenticServer(options?: {
         'Set-Cookie': issueStudioSession(internalSecret),
       })
       res.end(JSON.stringify({ ok: true, sessionTtlSeconds: 3600 }))
+      return
+    }
+
+    // ==========================================================
+    // Login DEMO del Studio (2026-11-17, paridad con 2B): entrada sin registro
+    // para probar la capa 2A desde la pantalla de acceso. Endurecida EXACTAMENTE
+    // igual que la de 2B: 403 SIEMPRE en producción (aunque DEMO_MODE=true),
+    // exige DEMO_MODE=true y credenciales administrativas configuradas, y
+    // comparte el MISMO rate limiter que el login clásico. Emite la MISMA
+    // cookie HttpOnly de sesión de operador (jamás expone el secreto).
+    // ==========================================================
+    if (req.method === 'POST' && url.pathname === '/studio/login-demo') {
+      if (process.env.NODE_ENV === 'production') {
+        console.warn('[Seguridad 2A ALERTA] Intento de login-demo en PRODUCCIÓN (bloqueado)')
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Forbidden: el login demo está prohibido en producción' }))
+        return
+      }
+      const internalSecret = process.env.INTERNAL_API_SECRET
+      const demoEnabled = String(process.env.DEMO_MODE || '').toLowerCase() === 'true'
+      if (!demoEnabled || !internalSecret) {
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Modo demo no habilitado. Configura DEMO_MODE=true en .env' }))
+        return
+      }
+      if (!studioLoginRate.allow(`studiologin:${clientKey(req)}`)) {
+        res.writeHead(429, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Demasiados intentos. Inténtalo más tarde.' }))
+        return
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Set-Cookie': issueStudioSession(internalSecret),
+      })
+      res.end(JSON.stringify({ ok: true, sessionTtlSeconds: 3600, demo: true }))
+      return
+    }
+
+    // ==========================================================
+    // Acceso directo al ECOSISTEMA (2026-11-17): el CRM (capa 1) emite un
+    // enlace firmado (HMAC-SHA256, TTL 90 s, un solo uso) SOLO a sesiones
+    // autenticadas; al abrirlo aquí se concede la MISMA sesión de operador
+    // del Studio. NO es el login-demo anónimo (esa puerta queda intacta).
+    // Fail-closed: sin ECOSYSTEM_SSO_SECRET la ruta NO existe (404).
+    // (2026-11-17 bis) Los fallos (403/404/429) ahora responden UNA PÁGINA
+    // HTML con el motivo (caducado / ya usado / no configurado) y el enlace
+    // para reintentar desde el CRM: jamás un JSON crudo ni un body vacío.
+    // ==========================================================
+    if (req.method === 'GET' && url.pathname === '/studio/login-ecosystem') {
+      if (process.env.NODE_ENV === 'production') {
+        console.warn(`[Seguridad 2A ALERTA] Intento de login-ecosystem en PRODUCCIÓN (IP: ${clientIp(req)})`)
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end(renderEcosystemErrorHtml({
+          title: 'Acceso Prohibido en Producción',
+          detail: 'El acceso directo SSO del ecosistema está estrictamente restringido a entornos de prueba/desarrollo y no se permite en producción.',
+        }))
+        return
+      }
+      const demoEnabled = String(process.env.DEMO_MODE || '').toLowerCase() === 'true'
+      if (!demoEnabled) {
+        console.warn(`[Seguridad 2A ALERTA] Intento de login-ecosystem con DEMO_MODE inactivo (IP: ${clientIp(req)})`)
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end(renderEcosystemErrorHtml({
+          title: 'Modo Demo No Habilitado',
+          detail: 'El acceso directo SSO del ecosistema requiere DEMO_MODE=true.',
+        }))
+        return
+      }
+      const ssoSecret = process.env.ECOSYSTEM_SSO_SECRET
+      if (!ssoSecret) {
+        const copy = ecosystemErrorCopy('ECOSYSTEM_SSO_SECRET no configurado (ruta deshabilitada)', false)
+        res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end(renderEcosystemErrorHtml(copy))
+        return
+      }
+      if (!studioLoginRate.allow(`studiologin:${clientKey(req)}`)) {
+        res.writeHead(429, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end(renderEcosystemErrorHtml({
+          title: 'Demasiados intentos',
+          detail: 'Se alcanzó el límite de canjes por minuto (protección anti-abuso). Espera un momento y vuelve a abrir la capa desde el botón Ecosistema del CRM.',
+        }))
+        return
+      }
+      const requestedOrg = url.searchParams.get('orgId') || undefined
+      const verdict = verifyEcosystemToken(String(url.searchParams.get('token') || ''), ssoSecret, Date.now(), requestedOrg)
+      if (!verdict.ok || !ecosystemJti.claim(verdict.payload.jti)) {
+        const jtiUsed = verdict.ok // verdict.ok=true aquí significa que el jti ya se había canjeado
+        console.warn(`[Seguridad 2A ALERTA] Canje ecosystem rechazado: ${verdict.ok ? 'jti ya utilizado' : verdict.reason} (IP: ${req.socket.remoteAddress})`)
+        const copy = ecosystemErrorCopy(verdict.ok ? 'jti ya utilizado' : verdict.reason, jtiUsed)
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' })
+        res.end(renderEcosystemErrorHtml(copy))
+        return
+      }
+      const internalSecret = process.env.INTERNAL_API_SECRET
+      if (!internalSecret) {
+        res.writeHead(503, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Service Unavailable: sin credenciales administrativas (fail-closed)' }))
+        return
+      }
+      res.writeHead(302, {
+        'Set-Cookie': issueStudioSession(internalSecret),
+        Location: '/',
+      })
+      res.end()
       return
     }
 
@@ -1897,7 +2005,11 @@ if (process.argv[1]?.includes('server.ts')) {
     }
   }
   const PORT = Number(process.env.PORT || 3003)
-  const { server, router, transport } = createAgenticServer()
+  const { server, router, transport } = createAgenticServer({
+    // Rutas de BD configurables por entorno (E2E autocontenido con bases temporales)
+    dbPath: process.env.WP_DB_PATH || undefined,
+    replayDbPath: process.env.WP_REPLAY_DB_PATH || undefined,
+  })
 // (A5-08, auditoría 2026-11-11) Umbrales de proceso: sin muerte silenciosa.
 process.on('unhandledRejection', (reason) => {
   console.error('[wp-server] unhandledRejection:', reason instanceof Error ? reason.message : reason)

@@ -1,5 +1,70 @@
 # CHANGELOG
 
+## 2026-11-17 — check:pii sin datos reales (hashes con sal, denylist local y whitelist exacta)
+
+- **`fix(pii)`**:
+  - **El escáner ya no contiene valores reales**: `scripts/check-pii.mjs` dejó de incrustar los datos prohibidos en texto plano (antes se detectaba a sí mismo: 6 violaciones y exit != 0 al correr `npm run check:pii`). Ahora los valores prohibidos viven SOLO como hashes SHA-256 con sal aleatoria por entrada en `scripts/pii-hashlist.json` (comprometido; funciona igual en CI).
+  - **`scripts/pii-denylist-build.mjs`**: constructor de la hashlist. Reconstrucción local sin publicar valores: `node scripts/pii-denylist-build.mjs --from-git "scripts/check-pii.mjs@<revision-antigua>" --out scripts/pii-hashlist.json` — extrae de la historia de git y nunca imprime ni guarda valores en claro.
+  - **Lista local opcional**: `scripts/pii-denylist.local.txt` (gitignored) o la ruta en `PII_DENYLIST_FILE`; si no hay ninguna denylist, se aplican solo los patrones genéricos con aviso explícito (CI no se rompe).
+  - **Whitelist exacta documentada**: rango ficticio 573000000000–573000000099 (normalizado 3000000000–3000000099) + 117 números exactos usados en pruebas (unión verificada de los 3 repos, 2026-11-17). Cualquier otro número colombiano de 10 dígitos iniciando en 3 se reporta.
+  - **Reporte redactado**: las violaciones se imprimen con el valor sustituido por `[REDACTADO]` y dígitos enmascarados; el número que dispara la alerta jamás aparece en el log.
+  - **Verificación**: exit 0 en los 3 repos; negativas: número no autorizado -> exit 1 (`TELEFONO_NO_AUTORIZADO`); valor real plantado -> exit 1 (`DATO_PROHIBIDO:phone`); lista local vía `PII_DENYLIST_FILE` -> exit 1 (`DATO_PROHIBIDO:name`); hashlist ausente -> avisos y exit 0.
+
+## 2026-11-17 — Higiene PII y blindaje de SSO Ecosistema
+
+- **`fix(pii)`**:
+  - **Guardián de PII (`scripts/check-pii.mjs`)**: Implementación del script de auditoría estricta para números reales y nombres en archivos rastreados; añadido `npm run check:pii`.
+  - **Integración en CI (`.github/workflows/ci.yml`)**: Validación automática en el pipeline de CI contra regresiones de datos personales en el repositorio público.
+- **`security(sso)`**:
+  - Endurecimiento de `/studio/login-ecosystem` en modo producción: rechazo incondicional con HTTP 403 cuando `NODE_ENV=production` y `DEMO_MODE=false`.
+  - Inclusión de validación multi-tenant en el token HMAC y revocación en `productionConfigProblems`. Suite: **324/324 PASS**.
+
+## 2026-11-17 — Acceso directo al ecosistema (SSO de un solo uso)
+
+- **`feat(studio)` (84d7232)**: `GET /studio/login-ecosystem` canjea enlaces SSO emitidos por el
+  CRM (capa 1) para abrir el studio con sesión de operador sin repetir credenciales:
+  - Token `v1.<payload>.<hmac>` — HMAC-SHA256 con `ECOSYSTEM_SSO_SECRET` compartido, TTL 90 s,
+    `jti` de UN SOLO USO (registro en memoria con purga perezosa), verificación timing-safe.
+  - Concesión: 302 a `/` con cookie HttpOnly de sesión del Studio (misma identidad que
+    `/studio/login` con `INTERNAL_API_SECRET`).
+  - Fail-closed: sin `ECOSYSTEM_SSO_SECRET` la ruta NO existe (404); sin credenciales
+    administrativas 503; rate limit compartido con el login del studio (10/min por IP).
+  - El login clásico y las puertas `/api/*` quedan intactos.
+  - Pruebas: `tests/ecosystem-login.test.ts` (8 aserciones). Suite: **318/318**.
+  - Docs: README §3.b, `.env.example` (`ECOSYSTEM_SSO_SECRET`).
+
+
+## 2026-11-17 — Reparación de producción real (FASE 1.E + higiene + arquitectura)
+
+### Seguridad / Privacidad — IA desactivada por defecto
+- **`fix(ai)` (53cb61f)**: `resolveAiProvider` reforzado con `isAiEnabled()`:
+  - Sin `AI_API_KEY` → `UnconfiguredAiProvider` (CERO llamadas HTTP a terceros).
+  - `AI_ENABLED=false` apaga la IA AUNQUE exista credencial (switch maestro).
+  - Con credencial (y sin `AI_ENABLED=false`) la IA activa (compatibilidad).
+- Documentación de privacidad: `.env.example` (bloque de IA con advertencia) y
+  README §2.b: al activar la IA, el TEXTO DE LAS CONVERSACIONES DE CLIENTES se
+  transmite al proveedor externo (`AI_API_URL`); evaluar contra Ley 1581.
+- Prueba: `tests/ai-disabled-by-default.test.ts` (6 casos, fetch inyectado que
+  verifica que solo sale al endpoint configurado y nada sale sin config).
+
+### Higiene y documentación
+- **`docs(hygiene)` (acd532f)**: aviso de canal NO oficial Baileys en README;
+  **motor de automatización DOCUMENTADO** en `FICHA.md` §7.b (automation_rules,
+  automation_events, stage_change_dedup, /api/crm/stage-change, disparadores y
+  acciones — código existente en `src/engine/crm-triggers.ts` que faltaba en
+  docs); conteos de pruebas sin número rígido que envejece; dummies de prueba
+  marcados `scan-secrets:allow`.
+- **`docs(architecture)` (a6cf359)**: `DOCS/DECISION_SQLITE_TYPES.md` (postura
+  `node:sqlite` + `--experimental-strip-types`: riesgos, mitigaciones,
+  comportamiento esperado y plan de migración por escenario).
+
+### Números de la sesión
+- Suite: **316/316** PASS (`npm test`, runner sin `--test-isolation` para
+  estabilidad Windows/Node 22.23) · `security:scan`: 0 secretos en el árbol.
+
+---
+
+
 ## 2026-11-15 — Producción real: verificación total, escáner de historial, addNode del studio (rama repair/produccion-real)
 
 ### Corregido (con prueba ejecutada)
