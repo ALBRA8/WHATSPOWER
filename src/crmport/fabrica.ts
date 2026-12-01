@@ -64,7 +64,13 @@ export function puertoCrmWhatsPowerDeEntorno(opciones: OpcionesEntornoCrmPort = 
       return single
     },
     ...(opciones.timeoutMs !== undefined ? { timeoutMs: opciones.timeoutMs } : {}),
-    ...(opciones.cacheTtlMs !== undefined ? { cacheTtlMs: opciones.cacheTtlMs } : {}),
+    // TTL de la caché fail-closed por env (acotado 5..60 s por el adaptador):
+    // útil para laboratorio/E2E; producción usa el default de 30 s.
+    ...(opciones.cacheTtlMs !== undefined
+      ? { cacheTtlMs: opciones.cacheTtlMs }
+      : env.WHATSPOWER_CRM_CACHE_TTL_MS
+        ? { cacheTtlMs: Number(env.WHATSPOWER_CRM_CACHE_TTL_MS) }
+        : {}),
     ...(opciones.fetchImpl ? { fetchImpl: opciones.fetchImpl } : {}),
   }
   return new CrmWhatsPowerPort(config)
