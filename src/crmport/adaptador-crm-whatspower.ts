@@ -33,9 +33,19 @@ import type {
  *     consentimiento/supresión; acquire de candado con el mismo holder = renovación),
  *     así que un reintento no duplica efectos. NUNCA se reintenta un 4xx/5xx
  *     ni se reintenta ciegamente (regla heredada del ADR).
- *  5. Caché fail-closed de lecturas (consentimiento y candados), TTL
- *     acotado 5..60 s (default 30 s): la caché SOLO acota hacia abajo —
- *     vencida se re-consulta; si la re-consulta falla, se responde
+ *  5. Caché fail-closed SOLO de estados que BLOQUEAN, TTL acotado 5..60 s
+ *     (default 30 s). Enmienda de la revisión de integración (previa a
+ *     B3/B4) sobre D-041: la versión anterior decía «SOLO acota hacia
+ *     abajo» y era FALSO — cachear `contactable:true` 30 s escondía una
+ *     baja registrada en el dueño por CUALQUIER otra vía (panel del CRM,
+ *     otra integración, llamada) hasta que venciera el TTL. La regla
+ *     corregida: un estado que AUTORIZA (`contactable:true`, `locked:false`)
+ *     JAMÁS se cachea — la lectura que autoriza siempre es fresca al dueño,
+ *     así que la baja o el candado tomado en el dueño bloquean el SIGUIENTE
+ *     envío SIN esperar el TTL. La caché solo retiene estados que BLOQUEAN:
+ *     puede RETARDAR un envío (un bloqueo servido de caché, hasta TTL — p.
+ *     ej. una reactivación tarda en verse), jamás autorizar uno prohibido.
+ *     Vencida la entrada se re-consulta; si la re-consulta falla, se responde
  *     fail-closed (jamás se sirve una entrada vencida para autorizar). Los
  *     errores NUNCA se cachean y las escrituras invalidan la llave tocada.
  *  6. Sin datos personales en logs: los errores citan la operación y la
@@ -230,7 +240,13 @@ export class CrmWhatsPowerPort implements CrmPort {
       suprimido: r.data.suprimido === true,
       contactable: r.data.contactable === true,
     }
-    this.cacheContacto.set(llave, { estado, vence: this.ahora() + this.cacheTtlMs })
+    // Enmienda de la revisión de integración (P3): SOLO se cachea el estado
+    // que BLOQUEA. `contactable:true` no entra en la caché: la baja
+    // registrada en el dueño por otra vía se ve en la SIGUIENTE lectura,
+    // sin esperar el TTL.
+    if (!estado.contactable) {
+      this.cacheContacto.set(llave, { estado, vence: this.ahora() + this.cacheTtlMs })
+    }
     return estado
   }
 
@@ -298,7 +314,12 @@ export class CrmWhatsPowerPort implements CrmPort {
       return { locked: false, holder: null, leaseUntil: null, conversationId, ...this.falloDe(r) }
     }
     const estado = estadoCandadoDe(r.data, conversationId)
-    this.cacheCandado.set(llave, { estado, vence: this.ahora() + this.cacheTtlMs })
+    // Enmienda P3: solo se cachea el candado ACTIVO (bloquea). Un hilo libre
+    // se re-consulta siempre: un candado tomado en el dueño por otro holder
+    // es visible en la siguiente lectura, sin esperar el TTL.
+    if (estado.locked) {
+      this.cacheCandado.set(llave, { estado, vence: this.ahora() + this.cacheTtlMs })
+    }
     return estado
   }
 
@@ -318,7 +339,10 @@ export class CrmWhatsPowerPort implements CrmPort {
       }
     }
     const estado = estadoCandadoDe(r.data, typeof r.data.conversationId === 'string' ? r.data.conversationId : null)
-    this.cacheCandado.set(llave, { estado, vence: this.ahora() + this.cacheTtlMs })
+    // Enmienda P3: igual que consultarCandado — solo se cachea el BLOQUEO.
+    if (estado.locked) {
+      this.cacheCandado.set(llave, { estado, vence: this.ahora() + this.cacheTtlMs })
+    }
     return estado
   }
 
