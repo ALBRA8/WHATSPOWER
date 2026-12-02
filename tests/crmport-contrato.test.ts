@@ -141,8 +141,9 @@ test('T-PORT-07: reintento ÚNICO ante fallo de red y jamás ante 4xx/5xx', asyn
   }
 })
 
-test('T-PORT-08: caché — hit dentro del TTL, vencida re-consulta, escritura invalida, TTL acotado ≤ 60 s', async () => {
-  const crm = await levantarMockCrm({ organizationId: ORG, estadoContacto: { consentido: true, suprimido: false, contactable: true } })
+test('T-PORT-08: caché — SOLO bloqueos se cachean (hit dentro del TTL); contactable:true SIEMPRE fresco; vencida re-consulta; escritura invalida; TTL acotado ≤ 60 s', async () => {
+  const estado = { consentido: true, suprimido: false, contactable: true }
+  const crm = await levantarMockCrm({ organizationId: ORG, estadoContacto: estado })
   try {
     let ahora = 1_000_000
     const puerto = new CrmWhatsPowerPort({
@@ -151,24 +152,33 @@ test('T-PORT-08: caché — hit dentro del TTL, vencida re-consulta, escritura i
       cacheTtlMs: 30_000,
       ahora: () => ahora,
     })
+    // P3 (enmienda): contactable:true JAMÁS se cachea — tres lecturas, tres GETs frescos.
     await puerto.consultarContacto(ORG, '573100000001')
     await puerto.consultarContacto(ORG, '573100000001')
     await puerto.consultarContacto(ORG, '573100000001')
-    assert.equal(crm.contar('GET', '/api/bot/consentimiento'), 1, 'hit de caché dentro del TTL')
+    assert.equal(crm.contar('GET', '/api/bot/consentimiento'), 3, 'contactable:true no se cachea: la lectura que autoriza es fresca')
+    // el dueño BLOQUEA el contacto (baja por otra vía): ese estado SÍ se cachea
+    estado.suprimido = true
+    estado.contactable = false
+    await puerto.consultarContacto(ORG, '573100000001')
+    assert.equal(crm.contar('GET', '/api/bot/consentimiento'), 4)
+    await puerto.consultarContacto(ORG, '573100000001')
+    assert.equal(crm.contar('GET', '/api/bot/consentimiento'), 4, 'hit de caché del BLOQUEO dentro del TTL (retardar, jamás autorizar)')
     ahora += 31_000 // venció → re-consulta (jamás se sirve vencida)
     await puerto.consultarContacto(ORG, '573100000001')
-    assert.equal(crm.contar('GET', '/api/bot/consentimiento'), 2)
-    // escritura invalida la llave
+    assert.equal(crm.contar('GET', '/api/bot/consentimiento'), 5)
+    // escritura invalida la llave (el bloqueo cacheado se pierde → re-consulta)
     await puerto.fijarConsentimiento(ORG, '573100000001', true, {})
     assert.equal(crm.contar('POST', '/api/bot/consentimiento'), 1)
     await puerto.consultarContacto(ORG, '573100000001')
-    assert.equal(crm.contar('GET', '/api/bot/consentimiento'), 3, 'la escritura invalidó la caché')
+    assert.equal(crm.contar('GET', '/api/bot/consentimiento'), 6, 'la escritura invalidó la caché')
     // TTL acotado: lo que pida más de 60 s queda en 60 s
     const ttlLargo = new CrmWhatsPowerPort({ baseUrl: crm.url, credencialPorOrg: () => 'k'.repeat(20), cacheTtlMs: 999_999 })
     assert.equal(ttlLargo.ttlCachéMs, CACHE_TTL_MAX_MS)
     assert.ok(CACHE_TTL_MAX_MS <= 60_000, 'el ADR acota la caché a ≤ 60 s')
   } finally { await crm.cerrar() }
 })
+
 
 test('T-PORT-09: sin credencial de la organización → fail-closed SIN red (jamás la de otra org)', async () => {
   const crm = await levantarMockCrm({ organizationId: ORG })
@@ -236,4 +246,75 @@ test('T-PORT-11: adaptador albra — paridad con las tiendas locales (sin cambio
   assert.equal(l.ok, true)
   const libre = await puerto.consultarCandadoPorContacto(ORG, '573100000001')
   assert.equal(libre.locked, false)
+})
+
+test('T-PORT-12: baja por OTRA VÍA — el siguiente envío se bloquea SIN esperar el TTL (contactable:true jamás se cachea)', async () => {
+  const estado = { consentido: true, suprimido: false, contactable: true }
+  const crm = await levantarMockCrm({ organizationId: ORG, estadoContacto: estado })
+  try {
+    let ahora = 1_000_000
+    const puerto = new CrmWhatsPowerPort({
+      baseUrl: crm.url,
+      credencialPorOrg: () => 'k'.repeat(20),
+      cacheTtlMs: 30_000,
+      ahora: () => ahora,
+    })
+    const lecturas = () => crm.contar('GET', '/api/bot/consentimiento')
+    // 1. primera lectura: contactable → NO entra en caché
+    const primera = await puerto.consultarContacto(ORG, '573100000001')
+    assert.equal(primera.contactable, true)
+    const trasPrimera = lecturas()
+    await puerto.consultarContacto(ORG, '573100000001')
+    assert.equal(lecturas(), trasPrimera + 1, 'cada lectura autorizadora vuelve al dueño (sin caché)')
+    // 2. la baja llega al dueño POR OTRA VÍA (panel del CRM, otra integración):
+    //    el espejo del mock cambia SIN que 2A se entere por escritura propia.
+    estado.suprimido = true
+    estado.contactable = false
+    // 3. SIN avanzar el reloj (dentro del TTL nominal) y SIN invalidación manual:
+    //    la SIGUIENTE lectura ya ve la baja — el siguiente envío se bloquea.
+    const trasBaja = await puerto.consultarContacto(ORG, '573100000001')
+    assert.equal(trasBaja.suprimido, true, 'la baja por otra vía se ve SIN esperar el TTL')
+    assert.equal(trasBaja.contactable, false)
+    // 4. el estado BLOQUEADOR sí se cachea dentro del TTL (no se golpea al dueño)
+    const antesBloqueo = lecturas()
+    await puerto.consultarContacto(ORG, '573100000001')
+    assert.equal(lecturas(), antesBloqueo, 'el bloqueo se sirve de caché dentro del TTL (la caché solo retarda)')
+    // 5. vencido el TTL se re-consulta al dueño (una reactivación se ve en ≤ TTL)
+    ahora += 31_000
+    await puerto.consultarContacto(ORG, '573100000001')
+    assert.equal(lecturas(), antesBloqueo + 1, 'vencida la caché se re-consulta al dueño')
+  } finally { await crm.cerrar() }
+})
+
+test('T-PORT-13: candados — locked:false jamás se cachea (un candado tomado en el dueño se ve sin TTL); locked:true sí', async () => {
+  const candados = new Map<string, { conversationId: string | null; locked: boolean; holder: string | null; leaseUntil: string | null }>()
+  const crm = await levantarMockCrm({ organizationId: ORG, candadosPorContacto: candados })
+  try {
+    let ahora = 1_000_000
+    const puerto = new CrmWhatsPowerPort({
+      baseUrl: crm.url,
+      credencialPorOrg: () => 'k'.repeat(20),
+      cacheTtlMs: 30_000,
+      ahora: () => ahora,
+    })
+    const lecturas = () => crm.contar('GET', '/api/bot/lock')
+    // hilo libre: NO se cachea — dos lecturas, dos GETs
+    await puerto.consultarCandadoPorContacto(ORG, '573100000001')
+    await puerto.consultarCandadoPorContacto(ORG, '573100000001')
+    assert.equal(lecturas(), 2, 'locked:false no se cachea: un candado ajeno nuevo se ve enseguida')
+    // 2A toma el hilo en el DUEÑO (otro proceso): visible SIN esperar TTL
+    candados.set('573100000001', { conversationId: 'cv_1', locked: true, holder: 'otro-proceso', leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+    const trasLock = await puerto.consultarCandadoPorContacto(ORG, '573100000001')
+    assert.equal(trasLock.locked, true)
+    assert.equal(trasLock.holder, 'otro-proceso')
+    // el candado ACTIVO sí se cachea dentro del TTL
+    const antes = lecturas()
+    const hit = await puerto.consultarCandadoPorContacto(ORG, '573100000001')
+    assert.equal(hit.locked, true)
+    assert.equal(lecturas(), antes, 'el candado activo se sirve de caché dentro del TTL (solo retarda el despacho)')
+    // vencido el TTL se re-consulta (una liberación se ve acotada por el TTL)
+    ahora += 31_000
+    await puerto.consultarCandadoPorContacto(ORG, '573100000001')
+    assert.equal(lecturas(), antes + 1)
+  } finally { await crm.cerrar() }
 })
