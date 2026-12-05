@@ -7,6 +7,7 @@ import { MockTransportSender, HttpAlbraTransportSender } from './adapters/transp
 import { MetaCloudOrgTransport } from './adapters/meta-cloud-org-transport.ts'
 import { MockCrmClient, HttpCrmClient } from './adapters/crm-client.ts'
 import { modoCrmPortDeEntorno, puertoCrmWhatsPowerDeEntorno } from './crmport/fabrica.ts'
+import { verificarDespliegue, type DespliegueVerificado } from './crmport/guarda.ts'
 import { SupresionNoDisponible } from './crmport/tipos.ts'
 import { renderStudioHtml } from './studio/studio-html.ts'
 import { renderEcosystemErrorHtml, ecosystemErrorCopy } from './studio/ecosystem-error-html.ts'
@@ -60,6 +61,10 @@ export function createAgenticServer(options?: {
   /** Ruta del anti-replay durable; ':memory:' para tests. Default: env REPLAY_DB_PATH o <repo>/db/replay-cache.db */
   replayDbPath?: string
 }) {
+  // GUARDA DE DESPLIEGUE / CRM_PORT_MODE (enmienda E-10): matriz de arranque
+  // que falla rápido — una combinación inválida NO construye adaptadores.
+  // Sin DESPLIEGUE el comportamiento es el histórico byte a byte.
+  const despliegueVerificado: DespliegueVerificado = verificarDespliegue()
   const db = createDatabase(options?.dbPath)
   // MOCK vs REAL (orden de cierre): el transporte se decide por TRANSPORT env con decisión
   // explícita. En producción NO se admite Mock silencioso: exige ALLOW_MOCK_TRANSPORT=true.
@@ -799,6 +804,12 @@ export function createAgenticServer(options?: {
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({
           status: 'ok',
+          // Enmienda E-10: la guarda de DESPLIEGUE / CRM_PORT_MODE corrió al
+          // arrancar (mode_verified) — NO es una sonda de red: el fail-closed
+          // por falta del dueño sigue siendo el fallo explícito del contrato.
+          despliegue: despliegueVerificado.despliegue,
+          crm_port_mode: despliegueVerificado.crmPortMode,
+          mode_verified: despliegueVerificado.modeVerified,
           service: 'albra-agentic-2a',
           uptimeSeconds: Math.floor(process.uptime()),
           timestamp: new Date().toISOString(),
@@ -1994,6 +2005,14 @@ export function createAgenticServer(options?: {
 
 // Auto-arranque si se ejecuta directamente con node
 if (process.argv[1]?.includes('server.ts')) {
+  // GUARDA DE DESPLIEGUE / CRM_PORT_MODE (E-10): falla rápido con un mensaje
+  // de una línea — antes de producción, de puertos o de adaptadores.
+  try {
+    verificarDespliegue()
+  } catch (err) {
+    console.error(`[Capa 2A ✋] ${(err as Error).message}`)
+    process.exit(1)
+  }
   // Guard fail-fast de entorno en producción (orden de cierre): sin secretos robustos
   // o con Mock no explícito, el servicio NO arranca. Lista variables, jamás valores.
   if (process.env.NODE_ENV === 'production') {
